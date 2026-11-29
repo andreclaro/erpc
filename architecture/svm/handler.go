@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 
+	"github.com/erpc/erpc/architecture/svm/svmpubsub"
 	"github.com/erpc/erpc/common"
 )
 
@@ -133,8 +134,9 @@ func (h *SvmArchitectureHandler) NewJsonRpcErrorExtractor() common.JsonRpcErrorE
 	return NewJsonRpcErrorExtractor()
 }
 
-// PubSub is nil: SVM WebSocket subscriptions are not served yet.
-func (h *SvmArchitectureHandler) PubSub() common.PubSubDialect { return nil }
+// PubSub is the Agave subscription dialect: per-kind subscribe/unsubscribe
+// methods, u64 ids, relay-fed upstream topics (architecture/svm/svmpubsub).
+func (h *SvmArchitectureHandler) PubSub() common.PubSubDialect { return svmpubsub.Default() }
 
 // IgnoresNotification drops the id-less keepalive ping, as Agave does: it
 // is neither run nor answered, so it is not metered either.

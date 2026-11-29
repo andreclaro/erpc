@@ -96,8 +96,11 @@ func (sm *SubscriptionManager) Subscribe(
 	}
 
 	subType, variantParams := dialect.SubscribeKind(method, jrReq.Params)
+	// EVM logs alone carry a bloom filter: the "logs" kind word is shared
+	// with SVM's logsSubscribe, which names no such filter, so gate the
+	// parse on the connection's dialect.
 	var logsFilter *logfilter.LogsFilter
-	if subType == evmpubsub.KindLogs {
+	if _, isEvm := dialect.(evmpubsub.Dialect); isEvm && subType == evmpubsub.KindLogs {
 		if logsFilter, err = parseLogsSubscribe(jrReq.Params); err != nil {
 			sm.recordFailureMetrics(project, nw, method, reqFinality, start, nq, err)
 			return nil, nil, err

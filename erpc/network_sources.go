@@ -548,7 +548,7 @@ func (r *sourceReconciler) setPush(s *source, heads bool, wanted []indexer.Topic
 	if heads {
 		topics = append(topics, indexer.TopicNewHeads)
 	}
-	if len(wanted) > 0 && r.nw.intake.admits(s.id) {
+	if len(wanted) > 0 && (r.nw.evmAdmissionFree() || r.nw.intake.admits(s.id)) {
 		for _, t := range wanted {
 			kind, _, _ := t.Relay()
 			switch r.nw.relay.Spec(kind).Placement {
@@ -705,16 +705,28 @@ func (n *Network) requireSubscriptionSource(ctx context.Context, method, subType
 	return nil
 }
 
+// evmAdmissionFree reports whether relay-topic admission applies: it
+// gates on EVM hash-vote admission, which architectures without such
+// votes (SVM today) do not have, so their push sources are admitted by
+// default.
+func (n *Network) evmAdmissionFree() bool {
+	_, isEvm := n.architectureHandler.PubSub().(evmpubsub.Dialect)
+	return !isEvm
+}
+
 // subscriptionSourced reports whether the last source pass found a feed
 // for subType; a subType with no source of its own always has one.
 func (n *Network) subscriptionSourced(subType string) bool {
 	n.sources.mu.Lock()
 	heads, push := n.sources.heads, n.sources.push
 	n.sources.mu.Unlock()
+	// The "newHeads"/"logs" kind words are EVM's; SVM's relay specs cover
+	// its kinds, so the EVM branches must not catch SVM subscribes.
+	_, isEvm := n.architectureHandler.PubSub().(evmpubsub.Dialect)
 	switch {
-	case subType == evmpubsub.KindNewHeads:
+	case isEvm && subType == evmpubsub.KindNewHeads:
 		return heads
-	case subType == evmpubsub.KindLogs:
+	case isEvm && subType == evmpubsub.KindLogs:
 		return heads && n.chainTracker != nil && n.chainTracker.ServesLogs()
 	case n.relay.Spec(subType) != nil:
 		return push
