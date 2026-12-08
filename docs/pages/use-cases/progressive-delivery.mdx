@@ -1,0 +1,156 @@
+---
+title: Progressive delivery
+description: Version-namespace the JSON-RPC cache so backend rollouts never serve stale-generation data — bump one config value per release.
+---
+
+import { LLMsTxtLink, AISection, ConfigTabs, PromptExample } from "../../components";
+
+<LLMsTxtLink />
+
+# Progressive delivery
+
+Rolling out a new version of the backend behind eRPC (nodes, indexers, a new
+build with different response shaping) has a cache problem: eRPC's cache keys
+are **version-blind** — `{networkId}:{blockRef}:{method}:{paramsHash}`.
+Finalized data is cached with no expiry, so an entry written under the old
+backend generation keeps being served after the new one takes over. Any
+behavioral difference between versions (format change, indexing bug, different
+`fallbackFinalityDepth`) turns into cross-version poisoning that a
+`FLUSHDB`-on-deploy can only paper over — and flushes punish your upstreams
+with a thundering herd.
+
+`cacheKeySuffix` fixes this structurally. It injects an identifier into every
+partition key (`{networkId}:{suffix}:{blockRef}`), giving each backend
+generation its **own cache namespace**:
+
+- **Promote** = bump the suffix. Old-generation entries become unreachable *by
+  key construction* — no flush on the critical path, no herd.
+- **Abort / rollback** = revert the suffix. The old generation's namespace is
+  untouched and still warm — instant rollback with cache hits, not misses.
+- **Cleanup** = purge retired namespaces lazily via the admin API, scoped by
+  suffix — never `FLUSHALL`.
+
+<ConfigTabs
+  path="(root)"
+  focusYaml="7,14,17"
+  yaml={`projects:
+  - id: main
+    networks:
+      - architecture: evm
+        # One namespace per backend generation. The deploy pipeline sets it
+        # (env expansion works here): cacheKeySuffix: \${CACHE_NS}
+        # Note: network-level field, sibling of evm:/svm:.
+        cacheKeySuffix: gen-a1b2c3
+        evm:
+          chainId: 1
+    upstreams:
+      # Upstreams NEVER change with the rollout — eRPC stays the stable
+      # facade while the backend pool rolls underneath.
+      - id: node-pool
+        type: evm
+        endpoint: https://nodes.internal:8545
+        evm:
+          chainId: 1
+database:
+  evmJsonRpcCache:
+    connectors:
+      - id: cache
+        driver: redis
+        redis:
+          addr: redis:6379
+    policies:
+      - connector: cache
+        network: "*"
+        method: "*"
+        finality: finalized
+        ttl: 0
+      - connector: cache
+        network: "*"
+        method: "*"
+        finality: unfinalized
+        ttl: 5s
+      # Deliberately NO realtime policy: head-moving reads stay live.`}
+  ts={`import { createConfig } from "@erpc/cloud/config";
+
+export default createConfig({
+  projects: [{
+    id: "main",
+    networks: [{
+      architecture: "evm",
+      evm: { chainId: 1 },
+      // One namespace per backend generation; the pipeline injects it.
+      cacheKeySuffix: "gen-a1b2c3",
+    }],
+    upstreams: [{
+      id: "node-pool",
+      type: "evm",
+      endpoint: "https://nodes.internal:8545",
+      evm: { chainId: 1 },
+    }],
+  }],
+  database: {
+    evmJsonRpcCache: {
+      connectors: [{
+        id: "cache",
+        driver: "redis",
+        redis: { addr: "redis:6379" },
+      }],
+      policies: [
+        { connector: "cache", network: "*", method: "*",
+          finality: "finalized", ttl: 0 },
+        { connector: "cache", network: "*", method: "*",
+          finality: "unfinalized", ttl: 5 },
+        // Deliberately NO realtime policy.
+      ],
+    },
+  },
+});`}
+/>
+
+## The playbook
+
+1. **Per release**, the deploy pipeline bumps `cacheKeySuffix` (e.g. a short
+   hash of the image tag) and restarts/reloads eRPC. New generation starts
+   with a cold namespace — first reads miss, go upstream, re-prime.
+2. **Want a warm start instead?** Before flipping traffic, replay your hot
+   read paths through eRPC against the new generation (a pre-warm job). Only
+   safe when the generations are response-compatible.
+3. **Gate on live behavior, not cache**: rollout gates (Argo Rollouts
+   analysis, your own health checks) must probe the backend directly — a gate
+   that reads through the cache certifies the old generation.
+4. **Abort** = revert the suffix. The previous namespace answers immediately.
+5. **Housekeeping** = purge the retired namespace when its soak window ends:
+
+```bash
+curl -X POST $ERPC_ADMIN/admin/purge-cache \
+  -H 'content-type: application/json' \
+  -d '{"scope": {"networkId": "evm:1", "cacheKeySuffix": "gen-old123"}, "dryRun": true}'
+```
+
+Review the match counts, then re-run with `"confirm": "WIPE"` (the admin API
+requires explicit confirmation and is gateable via `admin.allowMethods`).
+
+## What it buys you (and what it doesn't)
+
+| | `FLUSHDB` on deploy | `cacheKeySuffix` per generation |
+|---|---|---|
+| Stale-generation reads after promote | Possible until flushed | Structurally impossible |
+| Rollback cache state | Cold (everything was flushed) | Warm (old namespace untouched) |
+| Upstream thundering herd | Yes, at every deploy | Only first-read misses per key |
+| Storage | Bounded | Grows per generation — pair with `maxmemory` + an eviction policy, or purge retired suffixes |
+| Code changes | None | None — one config value |
+
+Keep the finality-tiered TTL policies (`finalized` long-TTL, `unfinalized`
+short-TTL, no realtime caching) — suffix namespacing is the *version* axis;
+finality tiers are the *chain* axis. You want both.
+
+<AISection title="Progressive delivery — agent starting points">
+
+This page sells the outcome; implementation lives in the feature pages. Fetch their
+machine-readable companions:
+
+- [Networks](/config/projects/networks) — `cacheKeySuffix` semantics, charset, `networkDefaults` inheritance, partition-key shape.
+- [EVM JSON-RPC cache](/config/database/evm-json-rpc-cache) — finality tiers and TTL policies (the chain-correctness axis that complements version namespacing).
+- [Admin API](/operation/admin) — `purge-cache` scoping by `networkId` + `cacheKeySuffix`, dry-run and confirmation gates.
+
+</AISection>

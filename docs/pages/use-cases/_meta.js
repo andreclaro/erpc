@@ -6,4 +6,5 @@ module.exports = {
 	"trust-the-data": { title: "Trust the data" },
 	"lock-it-down": { title: "Lock it down" },
 	"see-everything": { title: "See everything" },
+	"progressive-delivery": { title: "Progressive delivery" },
 };
